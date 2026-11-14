@@ -1580,6 +1580,9 @@ var knownDirectShims = []string{
 	"sceNpSetNpTitleId",
 	"sceNpRegisterPlusEventCallback",
 	"sceNpUnregisterPlusEventCallback",
+	"sceNpRegisterNpReachabilityStateCallback",
+	"sceNpUnregisterNpReachabilityStateCallback",
+	"sceNpGetUserIdByOnlineId",
 	"sceNpRegisterGamePresenceCallback",
 	// libSceNpCommon
 	"sceNpCmpOnlineId",
@@ -2721,6 +2724,8 @@ var knownDirectShims = []string{
 	"sceHttpSetEpoll",
 	"sceHttpDestroyEpoll",
 	"sceHttpSetConnectTimeOut",
+	"sceHttpSetAutoRedirect",
+	"sceHttpsGetSslError",
 	"sceHttpSetSendTimeOut",
 	"sceHttpSetRecvTimeOut",
 	"sceHttpSetRequestContentLength",

@@ -2067,6 +2067,10 @@ var knownDirectShims = []string{
 	"sceKernelAddUserEventEdge",
 	"sceKernelTriggerUserEvent",
 	"sceKernelDeleteUserEvent",
+	"sceKernelAddReadEvent",
+	"sceKernelDeleteReadEvent",
+	"sceKernelAddWriteEvent",
+	"sceKernelDeleteWriteEvent",
 	// VideoOut display
 	"sceVideoOutOpen",
 	"sceVideoOutClose",

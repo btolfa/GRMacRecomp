@@ -7,18 +7,18 @@
 // p * n + v, with the GCN vertex offsets in V0, V1, V3..V6 (V2 holds the primitive id).
 //
 // usage: gs_adjacency [<decrypted eboot ELF> <case file>...]
-//   Each case file names one real ES / GS / copy VS (file offsets in the ELF) and the registers of
-//   the draw that used them; the three are translated with those registers and the MSL set is
-//   compiled by Metal.
+//   Each case file holds the registers of a real GS draw and the guest memory its translations
+//   read, with the programs taken from the ELF; the ES and GS are translated as the runtime does
+//   and the MSL set is compiled by Metal.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -42,15 +42,28 @@ struct FakeMem {
     void Add32(uint64_t base, const std::vector<uint32_t>& w) {
         Add(base, w.data(), w.size() * sizeof(uint32_t));
     }
+    // A read may span adjacent regions (a case splits memory into eboot code and other bytes).
     static bool Read(void* ctx, uint64_t addr, void* dst, uint64_t size) {
         auto* m = static_cast<FakeMem*>(ctx);
-        for (const auto& r : m->regions) {
-            if (addr >= r.base && addr + size <= r.base + r.data.size()) {
-                std::memcpy(dst, r.data.data() + (addr - r.base), size);
-                return true;
+        auto* out = static_cast<uint8_t*>(dst);
+        while (size) {
+            const Region* hit = nullptr;
+            for (const auto& r : m->regions) {
+                if (addr >= r.base && addr < r.base + r.data.size()) {
+                    hit = &r;
+                    break;
+                }
             }
+            if (!hit) {
+                return false;
+            }
+            const uint64_t n = std::min<uint64_t>(size, hit->base + hit->data.size() - addr);
+            std::memcpy(out, hit->data.data() + (addr - hit->base), n);
+            out += n;
+            addr += n;
+            size -= n;
         }
-        return false;
+        return true;
     }
 };
 
@@ -149,7 +162,7 @@ id<MTLFunction> Function(id<MTLDevice> dev, const char* label, const char* src,
     return fn;
 }
 
-// Every MSL of the set compiles; the kernels make pipeline states.
+// Every MSL of the set compiles; the geometry kernel makes a pipeline state.
 bool CompileSet(id<MTLDevice> dev, const char* label, const GcnGsShaderSet& set,
                 id<MTLComputePipelineState>* gs_pso) {
     const std::string l = label;
@@ -161,17 +174,17 @@ bool CompileSet(id<MTLDevice> dev, const char* label, const GcnGsShaderSet& set,
     if (!es || !es16 || !es32 || !gs || !vs) {
         return false;
     }
-    for (id<MTLFunction> fn : {es, es16, es32, gs}) {
-        NSError* err = nil;
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) {
-            std::fprintf(stderr, "[FAIL] %s: compute pipeline: %s\n", label,
-                         err ? err.localizedDescription.UTF8String : "?");
-            return false;
-        }
-        if (fn == gs && gs_pso) {
-            *gs_pso = pso;
-        }
+    // (the export kernels read their vertex attributes through stage_in: their pipelines need the
+    // draw's vertex layout, so only their libraries are checked here)
+    NSError* err = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:gs error:&err];
+    if (!pso) {
+        std::fprintf(stderr, "[FAIL] %s: geometry kernel pipeline: %s\n", label,
+                     err ? err.localizedDescription.UTF8String : "?");
+        return false;
+    }
+    if (gs_pso) {
+        *gs_pso = pso;
     }
     return true;
 }
@@ -377,15 +390,30 @@ bool TestAdjacency(id<MTLDevice> dev, uint32_t in_primitive, uint32_t n,
 
 // ---- real shaders ----------------------------------------------------------------------------
 
-// A case file: `key value` lines (numbers in C syntax). Keys: es, gs, copy (file offsets of the
-// programs in the ELF, at their s_mov_b32 vcc_hi header), name, and the GS draw's registers:
-// prim (VGT_PRIMITIVE_TYPE), es_items (VGT_ESGS_RING_ITEMSIZE), gs_items (VGT_GS_VERT_ITEMSIZE),
-// max_out (VGT_GS_MAX_VERT_OUT), out_prim (VGT_GS_OUT_PRIM_TYPE), es_vgprs, gs_vgprs, es_ud,
-// gs_ud (VGPR counts and user SGPR counts of the programs), vs_out (VS_OUT_CONFIG), pos_format
-// (SPI_SHADER_POS_FORMAT), want_outputs (the GS output locations the kernel must write, e.g. 1).
-using Case = std::map<std::string, std::string>;
+// A case: the register file of a GS draw and the guest memory its ES and GS translations read
+// (PS4_DUMP_SHADERS writes both). Lines:
+//   name <text>
+//   reg <index> <value>                    (hex; the draw's non-zero SH / context / uconfig regs)
+//   code <guest addr> <ELF offset> <bytes> (hex; a program copied from the eboot)
+//   mem <guest addr> <hex bytes>           (any other read: fetch shader, sharps)
+//   want_input_vertices <n>
+// The stages are set up from the registers as the runtime does (PrepareGsDraw).
+struct Case {
+    std::string name = "real";
+    std::vector<uint32_t> regs = std::vector<uint32_t>(0x10000);
+    FakeMem mem;
+    uint32_t want_input_vertices = 0;
+};
 
-bool ReadCase(const char* path, Case& c) {
+std::vector<uint8_t> Hex(const std::string& h) {
+    std::vector<uint8_t> out(h.size() / 2);
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] = uint8_t(std::stoul(h.substr(2 * i, 2), nullptr, 16));
+    }
+    return out;
+}
+
+bool ReadCase(const char* path, const std::vector<uint8_t>& elf, Case& c) {
     std::ifstream f(path);
     if (!f) {
         std::fprintf(stderr, "[FAIL] cannot read %s\n", path);
@@ -393,111 +421,111 @@ bool ReadCase(const char* path, Case& c) {
     }
     std::string line;
     while (std::getline(f, line)) {
-        if (line.empty() || line[0] == '#') {
+        std::istringstream s(line);
+        std::string k;
+        if (!(s >> k) || k[0] == '#') {
             continue;
         }
-        std::istringstream s(line);
-        std::string k, v;
-        if (s >> k >> v) {
-            c[k] = v;
+        std::string a, b, n;
+        if (k == "name") {
+            s >> c.name;
+        } else if (k == "reg" && s >> a >> b) {
+            c.regs.at(std::stoul(a, nullptr, 16)) = uint32_t(std::stoul(b, nullptr, 16));
+        } else if (k == "code" && s >> a >> b >> n) {
+            const uint64_t off = std::stoull(b, nullptr, 16), size = std::stoull(n, nullptr, 16);
+            if (off + size > elf.size()) {
+                std::fprintf(stderr, "[FAIL] %s: code at ELF offset %#llx is outside the ELF\n",
+                             path, (unsigned long long)off);
+                return false;
+            }
+            c.mem.Add(std::stoull(a, nullptr, 16), elf.data() + off, size);
+        } else if (k == "mem" && s >> a >> b) {
+            const std::vector<uint8_t> bytes = Hex(b);
+            c.mem.Add(std::stoull(a, nullptr, 16), bytes.data(), bytes.size());
+        } else if (k == "want_input_vertices" && s >> a) {
+            c.want_input_vertices = uint32_t(std::stoul(a));
+        } else {
+            std::fprintf(stderr, "[FAIL] %s: bad line: %s\n", path, line.c_str());
+            return false;
         }
     }
     return true;
 }
 
-uint64_t Num(const Case& c, const char* key) {
-    const auto it = c.find(key);
-    if (it == c.end()) {
-        std::fprintf(stderr, "[FAIL] case without %s\n", key);
-        std::exit(1);
+gcn_shader* CompileStage(Case& c, const gcn_profile& prof, gcn_hw_stage hw, gcn_sw_stage sw,
+                         gcn_runtime_info& rt) {
+    gcn_compile_desc d{};
+    d.hw_stage = hw;
+    d.sw_stage = sw;
+    gcn_stage_from_regs(c.regs.data(), c.regs.size(), hw, &d.code_addr, d.user_data);
+    d.runtime = &rt;
+    d.profile = &prof;
+    d.read_guest = FakeMem::Read;
+    d.read_ctx = &c.mem;
+    d.flags = GCN_COMPILE_EMIT_MSL;
+    char err[1024] = {};
+    gcn_shader* sh = nullptr;
+    if (gcn_compile(&d, &sh, err, sizeof(err)) != GCN_OK) {
+        std::fprintf(stderr, "[FAIL] %s: %s 0x%llx: %s\n", c.name.c_str(),
+                     hw == GCN_HW_ES ? "ES" : "GS", (unsigned long long)d.code_addr, err);
+        return nullptr;
     }
-    return std::strtoull(it->second.c_str(), nullptr, 0);
+    return sh;
 }
 
-bool TestRealShaders(id<MTLDevice> dev, const std::vector<uint8_t>& elf, const Case& c) {
-    const std::string name = c.count("name") ? c.at("name") : "real";
-    // The ELF image at guest address 0: the programs read their own code and the footers.
-    FakeMem mem;
-    mem.Add(0, elf.data(), elf.size());
-
+bool TestRealShaders(id<MTLDevice> dev, Case& c) {
     gcn_profile prof;
     gcn_profile_default_metal(&prof);
-    char err[1024] = {};
-
-    gcn_runtime_info es_rt{};
-    es_rt.hw_stage = GCN_HW_ES;
-    es_rt.sw_stage = GCN_SW_VERTEX;
-    es_rt.num_allocated_vgprs = uint32_t(Num(c, "es_vgprs"));
-    es_rt.num_user_data = uint32_t(Num(c, "es_ud"));
-    es_rt.es.vertex_data_size = uint32_t(Num(c, "es_items"));
-    gcn_compile_desc es_desc{};
-    es_desc.hw_stage = GCN_HW_ES;
-    es_desc.sw_stage = GCN_SW_VERTEX;
-    es_desc.code_addr = Num(c, "es");
-    es_desc.runtime = &es_rt;
-    es_desc.profile = &prof;
-    es_desc.read_guest = FakeMem::Read;
-    es_desc.read_ctx = &mem;
-    es_desc.flags = GCN_COMPILE_EMIT_MSL;
-    gcn_shader* es_sh = nullptr;
-    if (gcn_compile(&es_desc, &es_sh, err, sizeof(err)) != GCN_OK) {
-        std::fprintf(stderr, "[FAIL] %s: ES: %s\n", name.c_str(), err);
-        return false;
+    gcn_runtime_info es_rt{}, gs_rt{};
+    gcn_runtime_info_from_regs(c.regs.data(), c.regs.size(), GCN_HW_ES, GCN_SW_VERTEX, &prof, &es_rt);
+    es_rt.vs_sw.tess_emulated_primitive = false;
+    gcn_runtime_info_from_regs(c.regs.data(), c.regs.size(), GCN_HW_GS, GCN_SW_GEOMETRY, &prof,
+                               &gs_rt);
+    if (gs_rt.gs.vs_copy_addr) {
+        gcn_find_binary_info(FakeMem::Read, &c.mem, gs_rt.gs.vs_copy_addr, &gs_rt.gs.vs_copy_size,
+                             &gs_rt.gs.vs_copy_hash);
     }
-
-    gcn_runtime_info gs_rt{};
-    gs_rt.hw_stage = GCN_HW_GS;
-    gs_rt.sw_stage = GCN_SW_GEOMETRY;
-    gs_rt.num_allocated_vgprs = uint32_t(Num(c, "gs_vgprs"));
-    gs_rt.num_user_data = uint32_t(Num(c, "gs_ud"));
-    gs_rt.gs.output_vertices = uint32_t(Num(c, "max_out"));
-    gs_rt.gs.num_invocations = 1;
-    gs_rt.gs.in_primitive = uint32_t(Num(c, "prim"));
-    gs_rt.gs.out_primitive[0] = uint32_t(Num(c, "out_prim")) & 0x3F;
-    gs_rt.gs.in_vertex_data_size = uint32_t(Num(c, "es_items"));
-    gs_rt.gs.out_vertex_data_size = uint32_t(Num(c, "gs_items"));
-    gs_rt.gs.vs_copy_addr = Num(c, "copy");
-    gcn_compile_desc gs_desc = es_desc;
-    gs_desc.hw_stage = GCN_HW_GS;
-    gs_desc.sw_stage = GCN_SW_GEOMETRY;
-    gs_desc.code_addr = Num(c, "gs");
-    gs_desc.runtime = &gs_rt;
-    gcn_shader* gs_sh = nullptr;
-    if (gcn_compile(&gs_desc, &gs_sh, err, sizeof(err)) != GCN_OK) {
-        std::fprintf(stderr, "[FAIL] %s: GS: %s\n", name.c_str(), err);
-        gcn_shader_destroy(es_sh);
-        return false;
-    }
-
-    bool ok = true;
+    gcn_shader* es_sh = CompileStage(c, prof, GCN_HW_ES, GCN_SW_VERTEX, es_rt);
+    gcn_shader* gs_sh = es_sh ? CompileStage(c, prof, GCN_HW_GS, GCN_SW_GEOMETRY, gs_rt) : nullptr;
+    bool ok = es_sh && gs_sh;
     for (int depth = 0; depth < 2 && ok; ++depth) {
         GcnMslOptions opts;
         gcn_msl_options_default(&opts);
         GcnGsShaderSet set{};
         if (!gcn_compile_gs_shaders_msl(es_sh, gs_sh, depth != 0, &opts, &set)) {
-            std::fprintf(stderr, "[FAIL] %s: gcn_compile_gs_shaders_msl: %s\n", name.c_str(),
+            std::fprintf(stderr, "[FAIL] %s: gcn_compile_gs_shaders_msl: %s\n", c.name.c_str(),
                          set.error ? set.error : "?");
             ok = false;
         } else {
-            std::printf("[..] %s: input %u (%u vertices), output %u, max %u vertices, %u varyings, "
-                        "es stride %u\n",
-                        name.c_str(), set.input_primitive, set.input_vertices,
+            std::printf("[..] %s: input %u (%u vertices), output %u, max %u vertices, %u "
+                        "varyings, es stride %u\n",
+                        c.name.c_str(), set.input_primitive, set.input_vertices,
                         set.output_primitive, set.max_vertices, set.num_varyings, set.es_stride);
-            ok = CompileSet(dev, name.c_str(), set, nullptr);
-            if (ok && c.count("want_input_vertices") &&
-                set.input_vertices != Num(c, "want_input_vertices")) {
-                std::fprintf(stderr, "[FAIL] %s: %u input vertices, want %llu\n", name.c_str(),
-                             set.input_vertices,
-                             (unsigned long long)Num(c, "want_input_vertices"));
+            // GS_ADJACENCY_MSL_DIR=<dir>: write the set's MSL there (to read what Metal runs)
+            if (const char* dir = std::getenv("GS_ADJACENCY_MSL_DIR")) {
+                const std::pair<const char*, const char*> files[] = {
+                    {"es", set.es_msl}, {"gs", set.gs_msl}, {"vs", set.vs_msl}};
+                for (const auto& [stage, src] : files) {
+                    std::ofstream(std::string(dir) + "/" + c.name + "_" + stage + ".metal") << src;
+                }
+            }
+            ok = CompileSet(dev, c.name.c_str(), set, nullptr);
+            if (ok && c.want_input_vertices && set.input_vertices != c.want_input_vertices) {
+                std::fprintf(stderr, "[FAIL] %s: %u input vertices, want %u\n", c.name.c_str(),
+                             set.input_vertices, c.want_input_vertices);
                 ok = false;
             }
         }
         gcn_free_gs_shaders_msl(&set);
     }
-    gcn_shader_destroy(gs_sh);
-    gcn_shader_destroy(es_sh);
+    if (gs_sh) {
+        gcn_shader_destroy(gs_sh);
+    }
+    if (es_sh) {
+        gcn_shader_destroy(es_sh);
+    }
     if (ok) {
-        std::printf("[OK] %s: ES, GS kernel and pass-through VS compile on Metal\n", name.c_str());
+        std::printf("[OK] %s: ES, GS kernel and pass-through VS compile on Metal\n", c.name.c_str());
     }
     return ok;
 }
@@ -522,7 +550,7 @@ int main(int argc, char** argv) {
             }
             for (int i = 2; i < argc; ++i) {
                 Case c;
-                ok = ReadCase(argv[i], c) && TestRealShaders(dev, elf, c) && ok;
+                ok = ReadCase(argv[i], elf, c) && TestRealShaders(dev, c) && ok;
             }
         }
         std::printf(ok ? "PASS\n" : "FAIL\n");

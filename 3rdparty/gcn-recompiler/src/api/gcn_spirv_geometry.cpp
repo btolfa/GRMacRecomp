@@ -420,9 +420,13 @@ void Rewriter::Collect() {
                     info.input_vertices = 3;
                     break;
                 case spv::ExecutionModeInputLinesAdjacency:
-                    Fail("input primitive lines with adjacency");
+                    info.input = GsInputPrimitive::LinesAdjacency;
+                    info.input_vertices = 4;
+                    break;
                 case spv::ExecutionModeInputTrianglesAdjacency:
-                    Fail("input primitive triangles with adjacency");
+                    info.input = GsInputPrimitive::TrianglesAdjacency;
+                    info.input_vertices = 6;
+                    break;
                 case spv::ExecutionModeOutputTriangleStrip:
                     info.output = GsOutputPrimitive::TriangleStrip;
                     has_output_mode = true;

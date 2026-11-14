@@ -26,7 +26,10 @@ constexpr u32 kGeometryThreads = 64;       ///< LocalSize x
 
 enum class ScalarType : u8 { Float, Int, Uint, Other };
 
-enum class GsInputPrimitive : u8 { Points, Lines, Triangles };
+/// The input primitive of a geometry shader. The adjacency ones carry 4 (lines: 1, 2 the line,
+/// 0, 3 its neighbours) and 6 (triangles: 0, 2, 4 the triangle, 1, 3, 5 the far vertices of the
+/// neighbours across edges 0-2, 2-4, 4-0) vertices, in the order the draw supplies them.
+enum class GsInputPrimitive : u8 { Points, Lines, Triangles, LinesAdjacency, TrianglesAdjacency };
 enum class GsOutputPrimitive : u8 { TriangleStrip, LineStrip };
 
 /// One member of the export shader kernel's output struct (SPIRV-Cross' `main0_out`).
@@ -88,7 +91,8 @@ struct StageInput {
     bool operator==(const StageInput&) const = default;
 };
 
-/// Checks the geometry shader's shape without rewriting: input points / lines / triangles,
+/// Checks the geometry shader's shape without rewriting: input points / lines / triangles (with
+/// or without adjacency),
 /// output triangle strip / line strip, Invocations 1, OutputVertices > 0, no streams, a plain
 /// Position output, outputs and inputs that are 32-bit scalars or vectors.
 GeometryRewrite AnalyzeGeometryShader(std::span<const u32> spirv);

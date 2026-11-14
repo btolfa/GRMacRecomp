@@ -1216,6 +1216,43 @@ bool ReadGuest(void* c, uint64_t addr, void* dst, uint64_t size) {
     return true;
 }
 
+// PS4_DUMP_SHADERS=<dir> (see DumpShaderAtDraw): a translation of an ES or GS program also writes
+// every guest read it made (the program, a fetch shader, sharps, the GS's copy VS) to
+// <dir>/reads_<stage>_<addr>.txt, one "<addr> <hex bytes>" line per read, so it can be repeated
+// off the game (3rdparty/gcn-recompiler/tests/gs_adjacency.mm).
+struct RecordedReads {
+    GuestContext* ctx;
+    std::string lines;
+};
+static bool RecordingReadGuest(void* c, uint64_t addr, void* dst, uint64_t size) {
+    auto* rec = (RecordedReads*)c;
+    if (!ReadGuest(rec->ctx, addr, dst, size)) return false;
+    char head[32];
+    snprintf(head, sizeof(head), "%llx ", (unsigned long long)addr);
+    rec->lines += head;
+    static const char* hex = "0123456789abcdef";
+    for (uint64_t i = 0; i < size; ++i) {
+        const uint8_t b = ((const uint8_t*)dst)[i];
+        rec->lines += hex[b >> 4];
+        rec->lines += hex[b & 15];
+    }
+    rec->lines += '\n';
+    return true;
+}
+static const char* TranslationReadsDir(gcn_hw_stage hw) {
+    static const char* dir = getenv("PS4_DUMP_SHADERS");
+    return (hw == GCN_HW_ES || hw == GCN_HW_GS) ? dir : nullptr;
+}
+static void WriteTranslationReads(const RecordedReads& rec, gcn_hw_stage hw, uint64_t code_addr) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/reads_%s_%llx.txt", TranslationReadsDir(hw), hw == GCN_HW_ES ? "es" : "gs",
+             (unsigned long long)code_addr);
+    if (FILE* f = fopen(path, "w")) {
+        fwrite(rec.lines.data(), 1, rec.lines.size(), f);
+        fclose(f);
+    }
+}
+
 using GmPages = std::vector<uint32_t>; // sorted page numbers
 // The textures a dispatch bound (Metal slot, texture), for a re-run that must bind the same ones.
 using GmTextures = std::vector<std::pair<uint32_t, id<MTLTexture>>>;
@@ -3945,12 +3982,18 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
     d.profile = &S.profile;
     d.read_guest = ReadGuest;
     d.read_ctx = S.ctx;
+    RecordedReads reads{S.ctx, {}};
+    if (TranslationReadsDir(hw)) {
+        d.read_guest = RecordingReadGuest;
+        d.read_ctx = &reads;
+    }
     d.flags = emit_msl ? GCN_COMPILE_EMIT_MSL : 0;
     d.msl = &S.msl;
     char err[1024] = {0};
     gcn_shader* sh = nullptr;
     const double t0 = CFAbsoluteTimeGetCurrent();
     const gcn_status st = gcn_compile(&d, &sh, err, sizeof(err));
+    if (TranslationReadsDir(hw)) WriteTranslationReads(reads, hw, code_addr);
     g_hitch.gcn_ms += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     if (st != GCN_OK) {
         RLog("compile-fail", "shader 0x%llx (hw %u) failed to compile: status %d: %s",
@@ -8046,6 +8089,24 @@ struct GsPipelineState {
     uint32_t gs_local_size[3] = {64, 1, 1};
 };
 
+// Vertices per primitive of a draw topology whose geometry-shader input is the draw's vertices in
+// order: primitive p takes vertices p * n .. p * n + n - 1. That holds for the lists; for the
+// adjacency lists the VGT hands the GS the 4 / 6 vertices as the draw supplies them (lines: 1, 2
+// the line, 0, 3 the neighbours; triangles: 0, 2, 4 the triangle, 1, 3, 5 the adjacent vertices).
+// 0: strips and fans, whose primitives share vertices in a hardware-defined order this path does
+// not model (it would feed the GS the wrong vertices), and topologies without a GS input.
+static uint32_t GsListVertices(PrimitiveType prim) {
+    switch (prim) {
+        case PrimitiveType::PointList: return 1;
+        case PrimitiveType::LineList: return 2;
+        case PrimitiveType::TriangleList:
+        case PrimitiveType::RectList: return 3;
+        case PrimitiveType::AdjLineList: return 4;
+        case PrimitiveType::AdjTriangleList: return 6;
+        default: return 0;
+    }
+}
+
 static std::unordered_map<uint64_t, GsShaderCacheEntry>& s_gs_shaders =
     *new std::unordered_map<uint64_t, GsShaderCacheEntry>;
 static std::unordered_map<std::string, GsPipelineState>& s_gs_pipelines =
@@ -10803,6 +10864,12 @@ bool PrepareGsDraw(const uint32_t* regs, const DrawArgs& args,
     DrawRec& r = *rp;
     RenderState& rs = r.rs;
     if (rs.raster.cull_front_and_back) return true;
+    if (GsListVertices(rs.raster.prim) == 0) {
+        RLog("gs-prim", "%s skipped: GS input of primitive type %s (%u) is not modelled", args.name,
+             NameOf(rs.raster.prim), (unsigned)rs.raster.prim);
+        NoteSkip(SkipReason::Primitive);
+        return true;
+    }
     if (args.indirect_addr != 0) {
         const uint64_t isz = args.index_type == 1 ? 4 : 2;
         if (!GuestRangeOk(args.indirect_addr, args.indexed ? 20 : 16) || (args.indirect_addr & 3) ||
@@ -12219,70 +12286,16 @@ void EncodeGsDraw(DrawRec& r) {
             instance_offset = r.ls_es_ud[es->info.instance_offset_sgpr];
     }
 
+    // The export kernel runs once per draw vertex, in draw order, and the geometry kernel reads
+    // input vertex v of primitive p at export output p * verts_per_prim + v: the GS input of the
+    // list topologies, adjacency lists included (GsListVertices).
+    const uint32_t verts_per_prim = gpipe->input_vertices;
     uint32_t prim_count = 0;
-    uint32_t gs_prim_type = 0; // 0=list, 1=strip, 2=fan, 3=adj_list, 4=adj_strip, 5=patch
-    uint32_t verts_per_prim = std::max(1u, gpipe->input_vertices);
     const uint32_t index_count = args.count;
     if (!indirect) {
-        switch (rs.raster.prim) {
-            case PrimitiveType::PointList:
-                prim_count = index_count;
-                gs_prim_type = 0;
-                verts_per_prim = 1;
-                break;
-            case PrimitiveType::LineList:
-                prim_count = index_count / 2;
-                gs_prim_type = 0;
-                verts_per_prim = 2;
-                break;
-            case PrimitiveType::LineStrip:
-                prim_count = index_count >= 2 ? index_count - 1 : 0;
-                gs_prim_type = 1;
-                verts_per_prim = 2;
-                break;
-            case PrimitiveType::TriangleList:
-                prim_count = index_count / 3;
-                gs_prim_type = 0;
-                verts_per_prim = 3;
-                break;
-            case PrimitiveType::TriangleFan:
-                prim_count = index_count >= 3 ? index_count - 2 : 0;
-                gs_prim_type = 2;
-                verts_per_prim = 3;
-                break;
-            case PrimitiveType::TriangleStrip:
-                prim_count = index_count >= 3 ? index_count - 2 : 0;
-                gs_prim_type = 1;
-                verts_per_prim = 3;
-                break;
-            case PrimitiveType::AdjLineList:
-                prim_count = index_count / 4;
-                gs_prim_type = 3;
-                verts_per_prim = 4;
-                break;
-            case PrimitiveType::AdjLineStrip:
-                prim_count = index_count >= 4 ? index_count - 3 : 0;
-                gs_prim_type = 4;
-                verts_per_prim = 4;
-                break;
-            case PrimitiveType::AdjTriangleList:
-                prim_count = index_count / 6;
-                gs_prim_type = 3;
-                verts_per_prim = 6;
-                break;
-            case PrimitiveType::AdjTriangleStrip:
-                prim_count = index_count >= 6 ? (index_count - 4) / 2 : 0;
-                gs_prim_type = 4;
-                verts_per_prim = 6;
-                break;
-            default:
-                prim_count = index_count / verts_per_prim;
-                gs_prim_type = 0;
-                break;
-        }
+        prim_count = index_count / verts_per_prim;
         if (prim_count == 0) return;
     }
-    (void)gs_prim_type;
 
     const uint32_t inst = indirect ? 1u : std::max(1u, args.num_instances);
     const uint32_t max_out_verts = std::max(1u, gpipe->max_vertices);

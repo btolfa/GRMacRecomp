@@ -861,6 +861,8 @@ typedef enum gcn_gs_input_primitive {
     GCN_GS_INPUT_POINTS = 0,
     GCN_GS_INPUT_LINES = 1,
     GCN_GS_INPUT_TRIANGLES = 2,
+    GCN_GS_INPUT_LINES_ADJACENCY = 3,
+    GCN_GS_INPUT_TRIANGLES_ADJACENCY = 4,
 } gcn_gs_input_primitive;
 typedef gcn_gs_input_primitive GcnGsInputPrimitive;
 
@@ -970,10 +972,11 @@ typedef struct gcn_gs_shader_set {
     uint32_t record_stride;     /* bytes of one GS vertex record (16 + 16 * num_varyings) */
     uint32_t index_slots;       /* index slots per primitive (2 * max_vertices) */
     union {
-        uint32_t input_primitive; /* GcnGsInputPrimitive (0 = points, 1 = lines, 2 = triangles) */
+        uint32_t input_primitive; /* GcnGsInputPrimitive (0 = points, 1 = lines, 2 = triangles,
+                                     3 = lines with adjacency, 4 = triangles with adjacency) */
         uint32_t input;
     };
-    uint32_t input_vertices;    /* vertices per input primitive (1, 2, or 3) */
+    uint32_t input_vertices;    /* vertices per input primitive (1, 2, 3, 4 or 6) */
     union {
         uint32_t output_primitive; /* GcnGsOutputPrimitive (0 = triangle_strip, 1 = line_strip) */
         uint32_t output;

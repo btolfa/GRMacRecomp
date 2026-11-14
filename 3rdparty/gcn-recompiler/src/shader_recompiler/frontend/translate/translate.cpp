@@ -307,6 +307,7 @@ void Translator::EmitPrologue(IR::Block* first_block) {
             [[fallthrough]];
         case AmdGpu::PrimitiveType::TriangleList:
         case AmdGpu::PrimitiveType::TriangleStrip:
+        case AmdGpu::PrimitiveType::TriangleFan:
         case AmdGpu::PrimitiveType::RectList:
             ir.SetVectorReg(IR::VectorReg::V3, ir.Imm32(2u)); // vertex 2
             [[fallthrough]];

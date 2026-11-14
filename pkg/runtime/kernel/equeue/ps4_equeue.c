@@ -2,11 +2,12 @@
 //
 // Orbis equeues are FreeBSD kqueues. Each guest equeue is backed by a host kqueue, which holds the
 // knotes whose filter the host kernel implements with the same semantics: EVFILT_TIMER (periodic,
-// EV_CLEAR, data = expirations since the last retrieval; one-shot for HR timers) and EVFILT_READ / EVFILT_WRITE on guest
-// fds, which are host fds (data = bytes available / space left, EV_EOF, NOTE_LOWAT). Events of
-// filters the host does not have (video out, graphics core, user events) are posted by the
-// runtime into a per-queue FIFO; a post triggers the host EVFILT_USER "wake" knote so a waiter
-// blocked in kevent64() returns and drains the FIFO.
+// EV_CLEAR, data = expirations since the last retrieval; one-shot for HR timers), EVFILT_READ /
+// EVFILT_WRITE on guest fds, which are host fds (data = bytes available / space left, EV_EOF,
+// NOTE_LOWAT), and EVFILT_USER (numbered -10 on the host, -11 on Orbis). Events of filters the
+// host does not have (video out, graphics core) are posted by the runtime into a per-queue FIFO;
+// a post triggers the host EVFILT_USER "wake" knote so a waiter blocked in kevent64() returns and
+// drains the FIFO.
 #include "ps4_equeue.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,10 +29,11 @@ _Static_assert(EVFILT_READ == ORBIS_KERNEL_EVFILT_READ && EVFILT_WRITE == ORBIS_
 // sign-extended 32-bit ids and never take this value.
 #define EQUEUE_WAKE_IDENT ((uint64_t)1 << 40)
 
-// Tag on the host ident of an HR timer: Orbis keeps EVFILT_HRTIMER apart from EVFILT_TIMER, the
-// host has one EVFILT_TIMER ident space. Guest timer ids are sign-extended 32-bit ids and never
-// carry this bit.
+// Host ident of an HR timer: Orbis keeps EVFILT_HRTIMER apart from EVFILT_TIMER, the host has one
+// EVFILT_TIMER ident space. The 32-bit id goes in the low word under a high word no sign-extended
+// guest timer id has.
 #define EQUEUE_HRTIMER_TAG ((uint64_t)1 << 41)
+#define HRTIMER_IDENT(id) ((uint64_t)(uint32_t)(id) | EQUEUE_HRTIMER_TAG)
 
 // FreeBSD strips the action flags from the kevent it keeps for a knote; XNU returns EV_ADD.
 #define HOST_ACTION_FLAGS (EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE)
@@ -295,9 +297,11 @@ static int convert_host_events(const struct kevent64_s *in, int n, OrbisKernelEv
             continue;
         }
         OrbisKernelEvent *e = &out[kept++];
-        int hr = in[i].filter == EVFILT_TIMER && (in[i].ident & EQUEUE_HRTIMER_TAG);
-        e->ident = hr ? in[i].ident & ~EQUEUE_HRTIMER_TAG : in[i].ident;
-        e->filter = hr ? ORBIS_KERNEL_EVFILT_HRTIMER : in[i].filter;
+        int hr = in[i].filter == EVFILT_TIMER && (in[i].ident >> 32) == (EQUEUE_HRTIMER_TAG >> 32);
+        e->ident = hr ? (uint64_t)(int64_t)(int32_t)in[i].ident : in[i].ident;
+        e->filter = hr                             ? ORBIS_KERNEL_EVFILT_HRTIMER
+                    : in[i].filter == EVFILT_USER ? ORBIS_KERNEL_EVFILT_USER
+                                                  : in[i].filter;
         e->flags = in[i].flags & (uint16_t)~HOST_ACTION_FLAGS;
         e->fflags = in[i].fflags;
         e->data = in[i].data;
@@ -413,12 +417,12 @@ int sceKernelAddHRTimerEvent(OrbisKernelEqueue eq, int id, const SceKernelTimesp
     if (!ts) return (int)ORBIS_KERNEL_ERROR_EFAULT;
     if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000L) return (int)ORBIS_KERNEL_ERROR_EINVAL;
     int64_t ns = ts->tv_sec * 1000000000LL + ts->tv_nsec;
-    return eq_change(eq, (uint64_t)(int64_t)id | EQUEUE_HRTIMER_TAG, EVFILT_TIMER, EV_ADD | EV_ONESHOT,
+    return eq_change(eq, HRTIMER_IDENT(id), EVFILT_TIMER, EV_ADD | EV_ONESHOT,
                      NOTE_NSECONDS | NOTE_CRITICAL, ns, udata);
 }
 
 int sceKernelDeleteHRTimerEvent(OrbisKernelEqueue eq, int id) {
-    return eq_change(eq, (uint64_t)(int64_t)id | EQUEUE_HRTIMER_TAG, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+    return eq_change(eq, HRTIMER_IDENT(id), EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
 }
 
 // size != 0 sets NOTE_LOWAT with data = size (the low-water mark), as libkernel is reported to do
@@ -449,29 +453,24 @@ int sceKernelDeleteWriteEvent(OrbisKernelEqueue eq, int fd) {
     return delete_fd_event(eq, fd, EVFILT_WRITE);
 }
 
-int sceKernelAddUserEvent(OrbisKernelEqueue id, int ident) {
-    KernelEqueueInternal *eq = eq_acquire(id);
-    if (!eq) return (int)ORBIS_KERNEL_ERROR_EBADF;
-    eq_release(eq);
-    return 0;
+// EVFILT_USER. sceKernelAddUserEvent registers a level-triggered event: once triggered it is
+// returned by every wait until it is deleted. sceKernelAddUserEventEdge registers it with
+// EV_CLEAR: one trigger, one return. Triggering an id that is not registered fails with ENOENT;
+// a trigger replaces the udata the wait returns.
+int sceKernelAddUserEvent(OrbisKernelEqueue eq, int id) {
+    return eq_change(eq, (uint64_t)(int64_t)id, EVFILT_USER, EV_ADD, 0, 0, NULL);
 }
 
-int sceKernelAddUserEventEdge(OrbisKernelEqueue id, int ident) {
-    return sceKernelAddUserEvent(id, ident);
+int sceKernelAddUserEventEdge(OrbisKernelEqueue eq, int id) {
+    return eq_change(eq, (uint64_t)(int64_t)id, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
 }
 
-int sceKernelTriggerUserEvent(OrbisKernelEqueue id, int ident, void *udata) {
-    return ps4_equeue_post_event(id, (uint64_t)ident, ORBIS_KERNEL_EVFILT_USER, 0, udata);
+int sceKernelTriggerUserEvent(OrbisKernelEqueue eq, int id, void *udata) {
+    return eq_change(eq, (uint64_t)(int64_t)id, EVFILT_USER, 0, NOTE_TRIGGER, 0, udata);
 }
 
-int sceKernelDeleteUserEvent(OrbisKernelEqueue id, int ident) {
-    KernelEqueueInternal *eq = eq_acquire(id);
-    if (!eq) return (int)ORBIS_KERNEL_ERROR_EBADF;
-    pthread_mutex_lock(&eq->mutex);
-    remove_events_locked(eq, (uint64_t)ident, ORBIS_KERNEL_EVFILT_USER);
-    pthread_mutex_unlock(&eq->mutex);
-    eq_release(eq);
-    return 0;
+int sceKernelDeleteUserEvent(OrbisKernelEqueue eq, int id) {
+    return eq_change(eq, (uint64_t)(int64_t)id, EVFILT_USER, EV_DELETE, 0, 0, NULL);
 }
 
 uint64_t sceKernelGetEventId(const OrbisKernelEvent *ev) {

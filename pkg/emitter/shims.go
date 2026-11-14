@@ -2454,6 +2454,11 @@ var knownDirectShims = []string{
 	"sceVideoRecordingStop",
 	"sceVideoRecordingGetStatus",
 	"sceVideoRecordingSetInfo",
+	// libSceContentSearch
+	"sceContentSearchInit",
+	"sceContentSearchTerm",
+	"sceContentSearchGetMyApplicationIndex",
+	"sceContentSearchGetNumOfContent",
 	// libSceScreenShot
 	"sceScreenShotEnable",
 	"sceScreenShotDisable",

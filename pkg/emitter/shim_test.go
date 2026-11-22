@@ -178,7 +178,7 @@ func TestPRXDynsymBindsMemcpyShim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := NewAsmEmitter(loaded, nil, nil)
+	e := NewAsmEmitter(loaded, nil, nil, nil)
 	wantNID := elfloader.CalculateNID("memcpy")
 	var memcpyAddr uint64
 	for _, sym := range loaded.DynSymbols {
@@ -419,7 +419,7 @@ func TestNonLocalTransfersAreShimmed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := NewAsmEmitter(loaded, nil, nil)
+	e := NewAsmEmitter(loaded, nil, nil, nil)
 	found := 0
 	for _, sym := range loaded.DynSymbols {
 		switch elfloader.NIDPrefix(sym.Name) {

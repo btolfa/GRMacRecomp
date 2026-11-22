@@ -130,7 +130,7 @@ const unresolvedStubShim = "shim_unresolved_stub"
 // (or at itself when there is no PLT) when neither a module export nor the canary applies, and
 // the emitter binds a host shim to the slots it can serve. What is left would jump to itself
 // forever, so it is routed to shim_unresolved_stub with its name instead.
-func collectUnresolvedImports(loaded *elfloader.LoadedELF, shimMap map[uint64]string) (out map[uint64]unresolvedImport, funcs, data int, dataNames []string) {
+func collectUnresolvedImports(loaded *elfloader.LoadedELF, shims *ImportShims, shimMap map[uint64]string) (out map[uint64]unresolvedImport, funcs, data int, dataNames []string) {
 	out = make(map[uint64]unresolvedImport)
 	seenData := make(map[string]bool)
 	for _, rel := range loaded.Relocations {
@@ -142,7 +142,7 @@ func collectUnresolvedImports(loaded *elfloader.LoadedELF, shimMap map[uint64]st
 		if rel.SymName == "" || rel.Offset+8 > uint64(len(loaded.MemoryImage)) {
 			continue
 		}
-		if _, ok := LookupShim(rel.SymName); ok {
+		if _, ok := shims.Lookup(rel.SymName); ok {
 			continue
 		}
 		slot := binary.LittleEndian.Uint64(loaded.MemoryImage[rel.Offset : rel.Offset+8])
@@ -185,21 +185,23 @@ func collectUnresolvedImports(loaded *elfloader.LoadedELF, shimMap map[uint64]st
 	return out, funcs, data, dataNames
 }
 
-// NewAsmEmitter creates a new ARM64 assembly emitter.
-func NewAsmEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, l *lifter.Arm64Lifter) *AsmEmitter {
+// NewAsmEmitter creates a new ARM64 assembly emitter for loaded, the image merged with the
+// linked modules.
+func NewAsmEmitter(loaded *elfloader.LoadedELF, modules []GuestModule, d *disasm.Disassembler, l *lifter.Arm64Lifter) *AsmEmitter {
+	shims := NewImportShims(modules)
 	shimMap := make(map[uint64]string)
 	bindAddr := func(name string, addr uint64) {
 		if name == "" || addr == 0 {
 			return
 		}
-		if shim, ok := LookupShim(name); ok {
+		if shim, ok := shims.Lookup(name); ok {
 			shimMap[addr] = shim
 		}
 	}
 	for _, rel := range loaded.Relocations {
 		if rel.Type == elfloader.R_X86_64_JUMP_SLOT && rel.Offset+8 <= uint64(len(loaded.MemoryImage)) {
 			if rel.SymName != "" {
-				if shim, ok := LookupShim(rel.SymName); ok {
+				if shim, ok := shims.Lookup(rel.SymName); ok {
 					if rel.PltAddr != 0 {
 						shimMap[rel.PltAddr] = shim
 					}
@@ -213,7 +215,7 @@ func NewAsmEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, l *lifte
 		if rel.SymName == "" {
 			continue
 		}
-		shim, ok := LookupShim(rel.SymName)
+		shim, ok := shims.Lookup(rel.SymName)
 		if !ok {
 			continue
 		}
@@ -229,7 +231,7 @@ func NewAsmEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, l *lifte
 		bindAddr(sym.Name, sym.Address)
 	}
 
-	unresolved, unresFuncs, unresData, unresDataNames := collectUnresolvedImports(loaded, shimMap)
+	unresolved, unresFuncs, unresData, unresDataNames := collectUnresolvedImports(loaded, shims, shimMap)
 	for addr := range unresolved {
 		shimMap[addr] = unresolvedStubShim
 	}
@@ -238,6 +240,7 @@ func NewAsmEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, l *lifte
 		elf:        loaded,
 		disasm:     d,
 		lifter:     l,
+		Modules:    modules,
 		shimMap:    shimMap,
 		unresolved: unresolved,
 		bb60fps:    isBloodborne109(loaded),

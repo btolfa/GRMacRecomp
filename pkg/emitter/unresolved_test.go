@@ -68,7 +68,7 @@ func unresolvedTestELF() *elfloader.LoadedELF {
 // reports it by name instead of jumping to its own PLT stub forever.
 func TestUnresolvedImportsAreBound(t *testing.T) {
 	loaded := unresolvedTestELF()
-	em := NewAsmEmitter(loaded, nil, nil)
+	em := NewAsmEmitter(loaded, nil, nil, nil)
 
 	for _, addr := range []uint64{unresPlt, unresGot, unresGlobDat} {
 		if got := em.shimMap[addr]; got != "shim_unresolved_stub" {

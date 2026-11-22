@@ -229,7 +229,7 @@ func buildBoundaryHarness(t *testing.T) string {
 	// guest_modules.c and its synthetic stubs as the emitter writes them for the image of
 	// unresolvedTestELF: recomp_register_guest_modules registers its unresolved imports.
 	modPath := filepath.Join(dir, "guest_modules.c")
-	modEm := NewAsmEmitter(unresolvedTestELF(), nil, nil)
+	modEm := NewAsmEmitter(unresolvedTestELF(), nil, nil, nil)
 	modEm.Modules = []GuestModule{{FileName: "libFake.prx", StartAddr: 0x800000, EndAddr: 0x810000,
 		Segments: []*elfloader.Segment{{Vaddr: 0x800000, Memsz: 0x10000, Flags: elf.PF_R | elf.PF_X}}}}
 	if err := modEm.EmitGuestModules(modPath); err != nil {

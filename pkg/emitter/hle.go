@@ -112,18 +112,7 @@ func NewHLEReport(loaded *elfloader.LoadedELF, modules []GuestModule) *HLEReport
 	}
 	r.NeededLibs = append([]string(nil), loaded.NeededLibs...)
 
-	exportNID := make(map[string]struct{})
-	for _, mod := range modules {
-		for _, exp := range mod.Exports {
-			if exp.Name == "" {
-				continue
-			}
-			exportNID[exp.Name] = struct{}{}
-			if nid := elfloader.NIDPrefix(exp.Name); nid != "" {
-				exportNID[nid] = struct{}{}
-			}
-		}
-	}
+	shims := NewImportShims(modules)
 	defined := make(map[string]struct{})
 	for _, sym := range loaded.DynSymbols {
 		if sym.Name != "" && sym.Address != 0 {
@@ -143,15 +132,11 @@ func NewHLEReport(loaded *elfloader.LoadedELF, modules []GuestModule) *HLEReport
 				Library: loaded.LibraryForNID(rel.SymName),
 				Class:   ImportUnresolved,
 			}
-			if shim, hit := LookupShim(rel.SymName); hit {
+			if shim, hit := shims.Lookup(rel.SymName); hit {
 				ent.Class = ImportHostShim
 				ent.Shim = shim
-			} else if _, hit := exportNID[rel.SymName]; hit {
+			} else if shims.exportedByLinkedModule(rel.SymName) {
 				ent.Class = ImportGuestExport
-			} else if nid := elfloader.NIDPrefix(rel.SymName); nid != "" {
-				if _, hit := exportNID[nid]; hit {
-					ent.Class = ImportGuestExport
-				}
 			}
 			if ent.Class == ImportUnresolved {
 				if _, hit := defined[rel.SymName]; hit {
@@ -213,16 +198,17 @@ func isImportReloc(rel elfloader.Relocation) bool {
 
 // ImportShimMap returns PLT/GOT addresses bound to a host shim without writing
 // the guest image (safe for analyze).
-func ImportShimMap(loaded *elfloader.LoadedELF, shim string) map[uint64]string {
+func ImportShimMap(loaded *elfloader.LoadedELF, modules []GuestModule, shim string) map[uint64]string {
 	out := make(map[uint64]string)
 	if loaded == nil || shim == "" {
 		return out
 	}
+	shims := NewImportShims(modules)
 	for _, rel := range loaded.Relocations {
 		if rel.SymName == "" {
 			continue
 		}
-		got, ok := LookupShim(rel.SymName)
+		got, ok := shims.Lookup(rel.SymName)
 		if !ok || got != shim {
 			continue
 		}

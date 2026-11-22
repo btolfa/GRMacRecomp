@@ -594,10 +594,9 @@ func Execute(args []string) (err error) {
 
 	l := lifter.NewArm64Lifter(knownFuncs)
 	l.SetTSO(cfg.TSO)
-	em := emitter.NewAsmEmitter(loaded, d, l)
+	em := emitter.NewAsmEmitter(loaded, moduleInfos, d, l)
 	em.AppDir = cfg.AppDir
 	em.PatchDir = cfg.PatchDir
-	em.Modules = moduleInfos
 	em.ChunkSize = cfg.ChunkSize
 	em.Workers = cfg.Jobs
 	em.Funcs = funcs

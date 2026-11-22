@@ -10,13 +10,42 @@ import (
 // CanonicalShims maps library/kernel symbol names and aliases to host runtime shims.
 var CanonicalShims = make(map[string]string, len(knownDirectShims)+len(shimAliases))
 
+// standInShims holds the host shims of standInLibraries ("shim_" + name).
+var standInShims = make(map[string]bool)
+
 func init() {
 	for _, name := range knownDirectShims {
 		CanonicalShims[name] = "shim_" + name
 	}
+	for _, names := range standInLibraries {
+		for _, name := range names {
+			CanonicalShims[name] = "shim_" + name
+			standInShims["shim_"+name] = true
+		}
+	}
 	for alias, target := range shimAliases {
 		CanonicalShims[alias] = target
 	}
+}
+
+// standInLibraries lists, per library, the symbols whose host shim ("shim_" + name) stands in for
+// a library that titles may ship themselves in sce_module, as an SDK PRX the build links ahead of
+// time. Such a shim serves a symbol only when no linked module exports it: when the title ships
+// the library, its own code runs, as on Orbis. Every other host shim binds even over a linked
+// export, because it replaces the shipped module on purpose (libc.prx: memcpy, __cxa_guard_*).
+// The NID aliases of these symbols live in shimAliases and share their shims.
+var standInLibraries = map[string][]string{
+	"libSceJobManager": {
+		"_ZN3sce3Job10JobManagerC1Ev",
+		"_ZN3sce3Job10JobManagerC2Ev",
+		"_ZN3sce3Job10JobManagerD1Ev",
+		"_ZN3sce3Job10JobManagerD2Ev",
+		"_ZN3sce3Job10JobManager27calculateRequiredMemorySizeEPKNS1_21MemorySizeQueryParamsE",
+		"_ZN3sce3Job10JobManager10initializeEPvmjjjmPKNS1_12ConfigParamsE",
+		"_ZN3sce3Job10JobManager24setPersistentThreadCountEj",
+		"_ZN3sce3Job10JobManager27getSequenceFactoryInterfaceENS1_8PriorityE",
+		"_ZN3sce3Job10JobManager8shutdownEv",
+	},
 }
 
 // shimAliases maps symbol aliases, wrappers, and NID overrides to their canonical host shims.
@@ -1382,16 +1411,6 @@ var knownDirectShims = []string{
 	"sceShareUtilityAdvanceInitialize",
 	"sceShareUtilityAdvanceTerminate",
 	"sceShareUtilityAdvanceSetUploadContentData",
-	// libSceJobManager
-	"_ZN3sce3Job10JobManagerC1Ev",
-	"_ZN3sce3Job10JobManagerC2Ev",
-	"_ZN3sce3Job10JobManagerD1Ev",
-	"_ZN3sce3Job10JobManagerD2Ev",
-	"_ZN3sce3Job10JobManager27calculateRequiredMemorySizeEPKNS1_21MemorySizeQueryParamsE",
-	"_ZN3sce3Job10JobManager10initializeEPvmjjjmPKNS1_12ConfigParamsE",
-	"_ZN3sce3Job10JobManager24setPersistentThreadCountEj",
-	"_ZN3sce3Job10JobManager27getSequenceFactoryInterfaceENS1_8PriorityE",
-	"_ZN3sce3Job10JobManager8shutdownEv",
 	"sceCoredumpGetStopInfoGpu",
 	"sceKernelSync",
 	"sceRemoteplayTerminate",
@@ -3375,4 +3394,63 @@ func LookupShim(name string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// ImportShims decides which host shim serves a symbol of the merged guest image: the eboot
+// with its linked modules. Every pass that binds imports or reports them asks it, so the
+// build and its report agree.
+type ImportShims struct {
+	linked map[string]struct{} // names, NIDs and plaintext names of linked module exports
+}
+
+// NewImportShims returns the shim rule for an image linked with modules.
+func NewImportShims(modules []GuestModule) *ImportShims {
+	s := &ImportShims{linked: make(map[string]struct{})}
+	for _, mod := range modules {
+		for _, exp := range mod.Exports {
+			if exp.Name == "" || exp.Address == 0 {
+				continue
+			}
+			s.linked[exp.Name] = struct{}{}
+			if nid := elfloader.NIDPrefix(exp.Name); nid != "" {
+				s.linked[nid] = struct{}{}
+			}
+			if canon, ok := elfloader.ResolveNID(exp.Name); ok && canon != "" {
+				s.linked[canon] = struct{}{}
+			}
+		}
+	}
+	return s
+}
+
+// Lookup returns the host shim for symbol name, or false when the symbol has none or its
+// shim stands in for a library whose linked module exports it (see standInLibraries).
+func (s *ImportShims) Lookup(name string) (string, bool) {
+	shim, ok := LookupShim(name)
+	if !ok {
+		return "", false
+	}
+	if standInShims[shim] && s.exportedByLinkedModule(name) {
+		return "", false
+	}
+	return shim, true
+}
+
+// exportedByLinkedModule matches name against linked exports the way
+// elfloader.ResolveModuleRelocations does: full name, NID, then plaintext name.
+func (s *ImportShims) exportedByLinkedModule(name string) bool {
+	if _, ok := s.linked[name]; ok {
+		return true
+	}
+	if nid := elfloader.NIDPrefix(name); nid != "" {
+		if _, ok := s.linked[nid]; ok {
+			return true
+		}
+	}
+	if canon, ok := elfloader.ResolveNID(name); ok && canon != "" {
+		if _, ok := s.linked[canon]; ok {
+			return true
+		}
+	}
+	return false
 }

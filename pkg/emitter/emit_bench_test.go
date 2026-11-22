@@ -44,7 +44,7 @@ func newEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, funcs []dis
 	for _, f := range funcs {
 		known[f.Addr] = true
 	}
-	em := emitter.NewAsmEmitter(loaded, d, lifter.NewArm64Lifter(known))
+	em := emitter.NewAsmEmitter(loaded, nil, d, lifter.NewArm64Lifter(known))
 	em.Funcs = funcs
 	return em
 }
